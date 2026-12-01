@@ -1,0 +1,14 @@
+name: Build Geode Mod (GD 2.2081)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    uses: geode-sdk/build-geode-mod/.github/workflows/build-mod.yml@main
+    with:
+      platforms: [windows, android64, android32]
+      geode: v4.2.0
