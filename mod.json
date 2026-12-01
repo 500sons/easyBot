@@ -1,14 +1,14 @@
 {
-	"geode": "6.1.0",
+	"geode": "5.8.1",
 	"gd": {
 		"win": "2.2081",
 		"android": "2.2081",
 		"mac": "2.2081",
 		"ios": "2.2081"
 	},
-	"version": "v1.0.0",
+	"version": "v2.0.0",
 	"id": "danik.easybot",
 	"name": "easyBot",
 	"developer": "Danik",
-	"description": "easyBot Geode mod for Geometry Dash 2.2081"
+	"description": "Macro bot for Geometry Dash 2.2081: record, play, save, load, speedhack and fake click"
 }
