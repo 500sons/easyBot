@@ -4,6 +4,7 @@
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <fstream>
 #include <sstream>
+#include <filesystem>
 #include <vector>
 
 using namespace geode::prelude;
@@ -20,12 +21,16 @@ namespace State {
     bool recording = false;
     bool playing = false;
     bool replaying = false;
+    bool hadPlayback = false;
     size_t cursor = 0;
     int frame = 0;
-    float speeds[4] = {0.5f, 1.f, 2.f, 4.f};
-    const char* speedNames[4] = {"0.5", "1", "2", "4"};
-    int speedIndex = 1;
+    float speeds[5] = {0.25f, 0.5f, 1.f, 2.f, 4.f};
+    const char* speedNames[5] = {"0.25", "0.5", "1", "2", "4"};
+    int speedIndex = 2;
+    int slot = 1;
     bool fakeClick = true;
+    bool loop = false;
+    bool autoPlay = false;
 }
 
 static void notify(const std::string& text) {
@@ -34,6 +39,14 @@ static void notify(const std::string& text) {
 
 static void applySpeed() {
     CCDirector::get()->getScheduler()->setTimeScale(State::speeds[State::speedIndex]);
+}
+
+static std::filesystem::path saveDir() {
+    return std::filesystem::path(Mod::get()->getSaveDir().string());
+}
+
+static std::string slotName(const char* ext) {
+    return "macro_slot" + std::to_string(State::slot) + ext;
 }
 
 static void spawnFakeClick(CCNode* parent, CCPoint pos) {
@@ -49,8 +62,7 @@ static void spawnFakeClick(CCNode* parent, CCPoint pos) {
     ));
 }
 
-// ---------- Простой разбор JSON для .ebm и .gdr.json ----------
-// Оба формата содержат объекты с полями frame, btn, down, 2p.
+// ---------- Разбор JSON для .ebm и .gdr.json ----------
 static bool readNumber(const std::string& seg, const std::string& key, long long& out) {
     auto pos = seg.find("\"" + key + "\"");
     if (pos == std::string::npos) return false;
@@ -65,8 +77,9 @@ static bool readBool(const std::string& seg, const std::string& key, bool& out) 
     if (pos == std::string::npos) return false;
     pos = seg.find(':', pos);
     if (pos == std::string::npos) return false;
-    out = seg.find("true", pos) != std::string::npos &&
-          seg.find("true", pos) < seg.find_first_of(",}", pos);
+    auto t = seg.find("true", pos);
+    auto end = seg.find_first_of(",}", pos);
+    out = (t != std::string::npos && t < end);
     return true;
 }
 
@@ -109,7 +122,7 @@ static void writeEbm(const std::filesystem::path& p) {
 static void writeGdrJson(const std::filesystem::path& p) {
     std::ofstream f(p);
     f << "{\n  \"author\": \"easyBot\",\n  \"description\": \"Converted macro\",\n"
-      << "  \"gameVersion\": 2.2081,\n  \"version\": 1.0,\n  \"framerate\": 240.0,\n"
+      << "  \"gameVersion\": 2.2091,\n  \"version\": 1.0,\n  \"framerate\": 240.0,\n"
       << "  \"seed\": 0,\n  \"coins\": 0,\n  \"ldm\": false,\n"
       << "  \"bot\": {\"name\": \"easyBot\", \"version\": \"v2.0.0\"},\n"
       << "  \"inputs\": [\n";
@@ -140,7 +153,7 @@ class $modify(EBGameLayer, GJBaseGameLayer) {
     }
 };
 
-// Воспроизведение и скорость
+// Воспроизведение, скорость, loop и auto play
 class $modify(EBPlayLayer, PlayLayer) {
     void update(float dt) {
         if (State::playing || State::recording) {
@@ -152,11 +165,7 @@ class $modify(EBPlayLayer, PlayLayer) {
                    State::macro[State::cursor].frame <= State::frame) {
                 auto& e = State::macro[State::cursor];
                 State::replaying = true;
-                if (e.down) {
-                    this->pushButton(e.button, e.p1);
-                } else {
-                    this->releaseButton(e.button, e.p1);
-                }
+                this->handleButton(e.down, e.button, e.p1);
                 State::replaying = false;
                 State::cursor++;
             }
@@ -178,6 +187,11 @@ class $modify(EBPlayLayer, PlayLayer) {
         State::frame = 0;
         State::cursor = 0;
         PlayLayer::resetLevel();
+        // После смерти или рестарта запускаем макрос снова
+        if (!State::recording && !State::macro.empty() &&
+            (State::loop && State::hadPlayback || State::autoPlay)) {
+            State::playing = true;
+        }
     }
 };
 
@@ -185,6 +199,8 @@ class $modify(EBPlayLayer, PlayLayer) {
 class $modify(EBPauseLayer, PauseLayer) {
     struct Fields {
         CCLayerColor* panel = nullptr;
+        CCLabelBMFont* slotLabel = nullptr;
+        CCLabelBMFont* speedLabel = nullptr;
     };
 
     void customSetup() {
@@ -200,22 +216,31 @@ class $modify(EBPauseLayer, PauseLayer) {
         toggleMenu->setPosition(winSize.width - 35.f, 35.f);
         this->addChild(toggleMenu, 100);
 
-        auto panel = CCLayerColor::create(ccc4(0, 0, 0, 170), 230, 230);
-        panel->setPosition(ccp(winSize.width / 2 - 115, winSize.height / 2 - 115));
+        auto panel = CCLayerColor::create(ccc4(0, 0, 0, 170), 260, 180);
+        panel->setPosition(ccp(winSize.width / 2 - 130, winSize.height / 2 - 90));
         panel->setVisible(false);
         this->addChild(panel, 101);
         m_fields->panel = panel;
 
-        auto menu = CCMenu::create();
-        menu->addChild(makeButton("Record", menu_selector(EBPauseLayer::onRecord)));
-        menu->addChild(makeButton("Play", menu_selector(EBPauseLayer::onPlay)));
-        menu->addChild(makeButton("Save", menu_selector(EBPauseLayer::onSave)));
-        menu->addChild(makeButton("Load", menu_selector(EBPauseLayer::onLoad)));
-        menu->addChild(makeButton("Speed", menu_selector(EBPauseLayer::onSpeed)));
-        menu->addChild(makeButton("Fake click", menu_selector(EBPauseLayer::onFakeClick)));
-        menu->alignItemsVerticallyWithPadding(6.f);
-        menu->setPosition(ccp(115, 115));
-        panel->addChild(menu);
+        auto left = CCMenu::create();
+        left->addChild(makeButton("Record", menu_selector(EBPauseLayer::onRecord)));
+        left->addChild(makeButton("Play", menu_selector(EBPauseLayer::onPlay)));
+        left->addChild(makeButton("Save", menu_selector(EBPauseLayer::onSave)));
+        left->addChild(makeButton("Load", menu_selector(EBPauseLayer::onLoad)));
+        left->addChild(makeButton("Clear", menu_selector(EBPauseLayer::onClear)));
+        left->alignItemsVerticallyWithPadding(4.f);
+        left->setPosition(ccp(65, 90));
+        panel->addChild(left);
+
+        auto right = CCMenu::create();
+        right->addChild(makeButton("Slot", menu_selector(EBPauseLayer::onSlot)));
+        right->addChild(makeButton("Speed", menu_selector(EBPauseLayer::onSpeed)));
+        right->addChild(makeButton("Loop", menu_selector(EBPauseLayer::onLoop)));
+        right->addChild(makeButton("Auto", menu_selector(EBPauseLayer::onAuto)));
+        right->addChild(makeButton("Fake click", menu_selector(EBPauseLayer::onFakeClick)));
+        right->alignItemsVerticallyWithPadding(4.f);
+        right->setPosition(ccp(195, 90));
+        panel->addChild(right);
     }
 
     CCMenuItemSpriteExtra* makeButton(const char* text, SEL_MenuHandler sel) {
@@ -230,14 +255,17 @@ class $modify(EBPauseLayer, PauseLayer) {
     void onRecord(CCObject*) {
         if (State::recording) {
             State::recording = false;
-            notify("Запись остановлена: " + std::to_string(State::macro.size()) + " событий");
+            notify("Запись остановлена: " + std::to_string(State::macro.size()) +
+                   " нажатий, последний кадр " +
+                   std::to_string(State::macro.empty() ? 0 : State::macro.back().frame));
         } else {
             State::macro.clear();
             State::frame = 0;
             State::cursor = 0;
             State::playing = false;
+            State::hadPlayback = false;
             State::recording = true;
-            notify("Запись начата");
+            notify("Запись начата, слот " + std::to_string(State::slot));
         }
     }
 
@@ -248,6 +276,7 @@ class $modify(EBPauseLayer, PauseLayer) {
         }
         State::recording = false;
         State::playing = true;
+        State::hadPlayback = true;
         State::frame = 0;
         State::cursor = 0;
         notify("Воспроизведение");
@@ -255,22 +284,22 @@ class $modify(EBPauseLayer, PauseLayer) {
     }
 
     void onSave(CCObject*) {
-        auto dir = Mod::get()->getSaveDir();
-        writeEbm(dir / "macro.ebm");
-        writeGdrJson(dir / "macro.gdr.json");
-        notify("Сохранено: macro.ebm и macro.gdr.json (" +
-               std::to_string(State::macro.size()) + " событий)");
+        auto dir = saveDir();
+        writeEbm(dir / slotName(".ebm"));
+        writeGdrJson(dir / ("macro_slot" + std::to_string(State::slot) + ".gdr.json"));
+        notify("Слот " + std::to_string(State::slot) + ": сохранено " +
+               std::to_string(State::macro.size()) + " нажатий");
     }
 
     void onLoad(CCObject*) {
-        auto dir = Mod::get()->getSaveDir();
+        auto dir = saveDir();
         std::filesystem::path path;
         if (std::filesystem::exists(dir / "import.gdr.json")) {
             path = dir / "import.gdr.json";
-        } else if (std::filesystem::exists(dir / "macro.ebm")) {
-            path = dir / "macro.ebm";
+        } else if (std::filesystem::exists(dir / slotName(".ebm"))) {
+            path = dir / slotName(".ebm");
         } else {
-            notify("Положите import.gdr.json или macro.ebm в папку мода");
+            notify("Нет файла в слоте " + std::to_string(State::slot));
             return;
         }
         State::macro = parseMacro(readFile(path));
@@ -278,12 +307,35 @@ class $modify(EBPauseLayer, PauseLayer) {
             notify("В файле нет нажатий");
             return;
         }
-        notify("Загружено: " + std::to_string(State::macro.size()) + " событий");
+        State::hadPlayback = false;
+        notify("Загружено: " + std::to_string(State::macro.size()) + " нажатий");
+    }
+
+    void onClear(CCObject*) {
+        State::macro.clear();
+        State::hadPlayback = false;
+        State::playing = false;
+        notify("Макрос очищен");
+    }
+
+    void onSlot(CCObject*) {
+        State::slot = State::slot % 3 + 1;
+        notify("Слот " + std::to_string(State::slot));
     }
 
     void onSpeed(CCObject*) {
-        State::speedIndex = (State::speedIndex + 1) % 4;
+        State::speedIndex = (State::speedIndex + 1) % 5;
         notify(std::string("Скорость x") + State::speedNames[State::speedIndex]);
+    }
+
+    void onLoop(CCObject*) {
+        State::loop = !State::loop;
+        notify(State::loop ? "Loop включён" : "Loop выключен");
+    }
+
+    void onAuto(CCObject*) {
+        State::autoPlay = !State::autoPlay;
+        notify(State::autoPlay ? "Auto play включён" : "Auto play выключен");
     }
 
     void onFakeClick(CCObject*) {
